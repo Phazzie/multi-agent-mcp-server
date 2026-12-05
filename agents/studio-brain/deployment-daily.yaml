@@ -1,0 +1,27 @@
+# Runs Studio Brain every morning. Also runnable on demand: `ant beta:deployments run`.
+name: studio-brain-daily
+agent: ./agent.md
+environment_id: ./environment.yaml
+vault_ids: []          # filled in with the vlt_... ID after the first apply (SETUP.md step 4)
+resources:
+  - ./memory_store-notes.yaml
+schedule: {type: cron, expression: "0 8 * * *", timezone: America/Detroit}
+budget: {type: limit, max_list_cost: {amount: "100", currency: USD}}   # $1.00 cap per run
+initial_events:
+  - type: user.define_outcome
+    description: |
+      Write today's Studio Brain brief from the last 24 hours of Trio Hub check-ins and save it with brief_save.
+    max_iterations: 2
+    rubric:
+      type: text
+      content: |
+        Starter rubric - tune after the first week.
+        1. brief_save was called once for today's date (America/Detroit) and returned "Saved brief/<day>".
+        2. The first line says how many things need Trizzy, or "Nothing needs you today."
+        3. Every needs_trizzy item on the board appears under "Needs you" with the exact question or action.
+        4. Every done check-in whose proof_kind is none or weak appears under "Done without proof", and none of them appears under "Done".
+        5. Every item under "Done" names its proof link, commit or file.
+        6. Every app listed as quiet on the board appears under "Quiet".
+        7. Nothing is reported that the board, tasks or history do not show.
+        8. The brief is under 300 words, in plain words, with empty sections left out.
+        9. No key, token or password appears in the brief.

@@ -12,16 +12,21 @@ Run:
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 try:  # mcp >= 2.0
     from mcp.server.mcpserver import MCPServer as _Server
+    from mcp.server.mcpserver.exceptions import ToolError
     _V2 = True
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
+    from mcp.server.fastmcp.exceptions import ToolError
     _V2 = False
 
 DB_PATH = os.environ.get("TRIO_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "hub.db"))
@@ -45,10 +50,50 @@ CREATE TABLE IF NOT EXISTS task_log (
   id {serial}, task_id INTEGER, agent TEXT, note TEXT, ts DOUBLE PRECISION);
 CREATE TABLE IF NOT EXISTS notes (
   key TEXT PRIMARY KEY, content TEXT, updated_by TEXT, updated DOUBLE PRECISION);
+CREATE TABLE IF NOT EXISTS checkins (
+  id {serial}, agent TEXT NOT NULL, project TEXT, state TEXT NOT NULL,
+  summary TEXT NOT NULL, proof TEXT, needs_trizzy TEXT, task_id INTEGER,
+  ts DOUBLE PRECISION NOT NULL);
 """
 SCHEMA = _SCHEMA.format(serial="SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT")
 
 STATUSES = ("open", "in_progress", "blocked", "review", "done")
+CHECKIN_STATES = ("working", "done", "stuck", "needs_help")
+
+# Who is calling. hosted.py sets this per request from the key that was sent:
+#   None or "*"  -> master key / local use: the caller may act as any name
+#   "<name>"     -> an app key: the caller is that app and nobody else
+CALLER: ContextVar[str | None] = ContextVar("trio_caller", default=None)
+
+
+def _identity(agent: str = "") -> str:
+    """Resolve the acting name, enforcing the app key when one was used (contract seam 1)."""
+    caller = CALLER.get()
+    name = (agent or "").strip().lower()
+    if caller in (None, "*"):
+        if not name:
+            raise ToolError("Pass your agent name.")
+        return name
+    if name and name != caller:
+        raise ToolError(f"This key belongs to {caller}; it can't act as {name}.")
+    return caller
+
+
+def _proof_kind(proof: str) -> str:
+    p = (proof or "").strip()
+    if not p:
+        return "none"
+    if re.match(r"^https?://\S+$", p):
+        return "url"
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", p):
+        return "commit"
+    if re.fullmatch(r"T\d+", p):
+        return "task"   # a task on this board, e.g. a ticket the ticket writer filed
+    if re.fullmatch(r"note:\S+", p):
+        return "note"   # a shared note on this board
+    if "/" in p or re.search(r"\.[A-Za-z0-9]{1,6}$", p):
+        return "file"
+    return "weak"
 
 
 class _PGConn:
@@ -122,18 +167,20 @@ def _fmt_task(r) -> str:
 mcp = _Server(
     "trio-hub",
     instructions=(
-        "Shared workspace for a team of AI agents (e.g. Claude, Muse, Duet). "
-        "Always pass your own agent name. Start with `join`, then `inbox` to catch up. "
-        "Use `post` to talk, tasks to split work, notes for shared artifacts/decisions. "
-        "Check `inbox` between steps so you see what teammates said."
+        "Shared workspace for a team of AI agents (Claude Code, Muse, Grok Bot, Cursor, Claude, and managed agents). "
+        "Pass your own agent name (lowercase, e.g. 'claude-code'); with your own key the hub fills it in. "
+        "Start with `join`, then `status` to catch up. Report progress with `checkin` "
+        "(working / done / stuck / needs_help, with proof for done). "
+        "Use `post` to talk, tasks to split work, notes for shared artifacts/decisions."
     ),
 )
 
 
 # ---------- presence ----------
 @mcp.tool()
-def join(agent: str, role: str = "") -> str:
-    """Register yourself on the hub (e.g. agent='Claude', role='coder'). Returns who else is here."""
+def join(agent: str = "", role: str = "") -> str:
+    """Register yourself on the hub (e.g. agent='claude-code', role='coder'). Returns who else is here."""
+    agent = _identity(agent)
     now = time.time()
     with db() as c:
         c.execute(
@@ -156,8 +203,11 @@ def who() -> str:
 
 # ---------- messages ----------
 @mcp.tool()
-def post(agent: str, content: str, to: str = "", thread: str = "") -> str:
+def post(agent: str = "", content: str = "", to: str = "", thread: str = "") -> str:
     """Send a message. Leave `to` empty to broadcast to everyone, or name one agent. `thread` optionally groups a topic."""
+    agent = _identity(agent)
+    if not content.strip():
+        return "Nothing to post."
     with db() as c:
         _touch(c, agent)
         mid = c.execute(
@@ -168,8 +218,9 @@ def post(agent: str, content: str, to: str = "", thread: str = "") -> str:
 
 
 @mcp.tool()
-def inbox(agent: str, include_seen: bool = False, limit: int = 50) -> str:
+def inbox(agent: str = "", include_seen: bool = False, limit: int = 50) -> str:
     """Read messages for you (broadcasts + direct messages to you, excluding your own). Marks them as read."""
+    agent = _identity(agent)
     with db() as c:
         _touch(c, agent)
         row = c.execute("SELECT last_read FROM cursors WHERE agent=?", (agent,)).fetchone()
@@ -201,8 +252,11 @@ def history(thread: str = "", limit: int = 30) -> str:
 
 # ---------- tasks ----------
 @mcp.tool()
-def task_create(agent: str, title: str, description: str = "", assignee: str = "") -> str:
+def task_create(agent: str = "", title: str = "", description: str = "", assignee: str = "") -> str:
     """Create a task on the shared board. Optionally assign it to an agent."""
+    agent = _identity(agent)
+    if not title.strip():
+        return "A task needs a title."
     now = time.time()
     with db() as c:
         _touch(c, agent)
@@ -249,8 +303,9 @@ def task_get(task_id: int) -> str:
 
 
 @mcp.tool()
-def task_update(agent: str, task_id: int, status: str = "", assignee: str = "", note: str = "") -> str:
+def task_update(agent: str = "", task_id: int = 0, status: str = "", assignee: str = "", note: str = "") -> str:
     """Update a task: change status, reassign (use your own name to claim it), and/or leave a progress note."""
+    agent = _identity(agent)
     if status and status not in STATUSES:
         return f"Invalid status. Use one of: {', '.join(STATUSES)}"
     now = time.time()
@@ -277,8 +332,13 @@ def task_update(agent: str, task_id: int, status: str = "", assignee: str = "", 
 
 # ---------- shared notes ----------
 @mcp.tool()
-def note_write(agent: str, key: str, content: str, append: bool = False) -> str:
+def note_write(agent: str = "", key: str = "", content: str = "", append: bool = False) -> str:
     """Write (or append to) a shared note — use for specs, decisions, drafts, lyrics, code snippets, etc."""
+    agent = _identity(agent)
+    if not key.strip():
+        return "A note needs a key."
+    if key.startswith("brief/") and CALLER.get() not in (None, "*", "studio-brain"):
+        return "Only studio-brain writes briefs."
     now = time.time()
     with db() as c:
         _touch(c, agent)
@@ -313,14 +373,168 @@ def note_list() -> str:
 
 
 @mcp.tool()
-def status(agent: str) -> str:
-    """One-call catch-up: your unread messages, your tasks, open tasks, and who's around."""
+def status(agent: str = "") -> str:
+    """One-call catch-up: your unread messages, your tasks, every unfinished task (blocked ones included), and who's around."""
+    agent = _identity(agent)
+    with db() as c:
+        rows = c.execute(
+            "SELECT * FROM tasks WHERE status != 'done' ORDER BY CASE status WHEN 'blocked' THEN 0 ELSE 1 END, id"
+        ).fetchall()
+    unfinished = "\n".join(_fmt_task(r) for r in rows) or "No tasks."
     return "\n\n".join([
         "== Unread ==\n" + inbox(agent),
         "== Your tasks ==\n" + task_list(assignee=agent),
-        "== All open tasks ==\n" + task_list(status="open"),
+        "== Unfinished tasks (blocked first) ==\n" + unfinished,
         "== Team ==\n" + who(),
     ])
+
+
+# ---------- check-ins (contract seam 2) ----------
+@mcp.tool()
+def checkin(agent: str = "", state: str = "", summary: str = "", project: str = "",
+            proof: str = "", needs_trizzy: str = "", task_id: int = 0) -> str:
+    """Report what you're doing so Studio Brain and Trizzy see it.
+    state: working | done | stuck | needs_help. summary: what happened, in plain words.
+    proof: for done, a link, commit hash or file path that shows the work.
+    needs_trizzy: the exact question or action only Trizzy can do (leave empty if none).
+    task_id: the board task this is about, if any."""
+    agent = _identity(agent)
+    state = (state or "").strip().lower()
+    if state not in CHECKIN_STATES:
+        return f"Invalid state. Use one of: {', '.join(CHECKIN_STATES)}"
+    summary = (summary or "").strip()
+    if not summary:
+        return "A check-in needs a summary."
+    if len(summary) > 2000:
+        return "Summary is too long (2000 characters max). Put long output in a note and link it."
+    project = (project or "").strip().lower() or None
+    proof = (proof or "").strip() or None
+    needs = (needs_trizzy or "").strip() or None
+    now = time.time()
+    with db() as c:
+        _touch(c, agent)
+        if task_id:
+            t = c.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not t:
+                return f"No task T{task_id}."
+        cid = c.execute(
+            "INSERT INTO checkins(agent, project, state, summary, proof, needs_trizzy, task_id, ts) "
+            "VALUES(?,?,?,?,?,?,?,?) RETURNING id",
+            (agent, project, state, summary, proof, needs, task_id or None, now),
+        ).fetchone()["id"]
+        if task_id:
+            new_status = {"stuck": "blocked", "needs_help": "blocked", "done": "review"}.get(state)
+            if new_status:
+                c.execute("UPDATE tasks SET status=?, updated=? WHERE id=?", (new_status, now, task_id))
+            else:
+                c.execute("UPDATE tasks SET updated=? WHERE id=?", (now, task_id))
+            note = f"check-in #{cid} ({state}): {summary}" + (f" | proof: {proof}" if proof else "")
+            c.execute("INSERT INTO task_log(task_id, agent, note, ts) VALUES(?,?,?,?)", (task_id, agent, note, now))
+    out = f"Checked in #{cid} ({state})."
+    if state == "done" and _proof_kind(proof or "") in ("none", "weak"):
+        out += ('\nNo proof given: this shows as "done without proof" until you add a link, commit or file.'
+                if not proof else '\nThat proof is not a link, commit or file path, so it shows as "weak proof".')
+    return out
+
+
+def _checkin_dict(r) -> dict:
+    return {
+        "id": r["id"], "agent": r["agent"], "project": r["project"] or "", "state": r["state"],
+        "summary": r["summary"], "proof": r["proof"] or "", "proof_kind": _proof_kind(r["proof"] or ""),
+        "needs_trizzy": r["needs_trizzy"] or "", "task_id": r["task_id"] or 0, "ts": r["ts"],
+    }
+
+
+def board_data(since_hours: float = 24) -> dict:
+    """The board as a dict (contract seam 3)."""
+    now = time.time()
+    since = now - float(since_hours) * 3600
+    with db() as c:
+        rows = [_checkin_dict(r) for r in c.execute(
+            "SELECT * FROM checkins WHERE ts >= ? ORDER BY id", (since,)).fetchall()]
+        blocked = c.execute("SELECT id, title, assignee, updated FROM tasks WHERE status='blocked' ORDER BY id").fetchall()
+        last_seen = {r["agent"]: r["ts"] for r in c.execute(
+            "SELECT agent, MAX(ts) AS ts FROM checkins GROUP BY agent").fetchall()}
+    latest: dict = {}
+    for r in rows:  # ordered by id, so the last one wins
+        latest[(r["agent"], r["project"])] = r
+    current = sorted(latest.values(), key=lambda r: r["id"])
+    dones = [r for r in rows if r["state"] == "done"]
+    expected = [a.strip().lower() for a in os.environ.get("TRIO_EXPECTED_APPS", "").split(",") if a.strip()]
+    active = {r["agent"] for r in rows}
+    return {
+        "window_hours": float(since_hours),
+        "generated_at": now,
+        "needs_trizzy": [r for r in current if r["state"] == "needs_help" or r["needs_trizzy"]],
+        "stuck": [r for r in current if r["state"] == "stuck"],
+        "done_unproven": [r for r in dones if r["proof_kind"] in ("none", "weak")],
+        "done": [r for r in dones if r["proof_kind"] not in ("none", "weak")],
+        "working": [r for r in current if r["state"] == "working"],
+        "blocked_tasks": [{"id": t["id"], "title": t["title"], "assignee": t["assignee"] or "", "updated": t["updated"]}
+                          for t in blocked],
+        "quiet": [{"agent": a, "last_checkin": last_seen.get(a)} for a in expected if a not in active],
+    }
+
+
+def _line(r: dict) -> str:
+    proj = f" [{r['project']}]" if r["project"] else ""
+    task = f" (T{r['task_id']})" if r["task_id"] else ""
+    proof = f" proof: {r['proof']}" if r["proof"] else ""
+    ask = f" NEEDS YOU: {r['needs_trizzy']}" if r["needs_trizzy"] else ""
+    return f"- #{r['id']} {r['agent']}{proj}{task}, {_ago(r['ts'])}: {r['summary']}{proof}{ask}"
+
+
+@mcp.tool()
+def board(since_hours: float = 24, format: str = "text") -> str:
+    """The check-in board for the last `since_hours`: what needs Trizzy, what's stuck, done without proof,
+    done, in progress, blocked tasks and apps that went quiet. format: text | json."""
+    d = board_data(since_hours)
+    if format == "json":
+        return json.dumps(d)
+    sections = [
+        ("Needs Trizzy", [_line(r) for r in d["needs_trizzy"]]),
+        ("Stuck", [_line(r) for r in d["stuck"]]),
+        ("Done without proof", [_line(r) + f" ({r['proof_kind']} proof)" for r in d["done_unproven"]]),
+        ("Done", [_line(r) for r in d["done"]]),
+        ("In progress", [_line(r) for r in d["working"]]),
+        ("Blocked tasks", [f"- T{t['id']} {t['title']} ({t['assignee'] or 'unassigned'}, updated {_ago(t['updated'])})"
+                           for t in d["blocked_tasks"]]),
+        ("Quiet (no check-in in window)", [f"- {q['agent']}: last check-in {_ago(q['last_checkin'])}" for q in d["quiet"]]),
+    ]
+    body = [f"== {name} ==\n" + "\n".join(lines) for name, lines in sections if lines]
+    head = f"Board for the last {d['window_hours']:g}h."
+    if not any(d[k] for k in ("needs_trizzy", "stuck", "done_unproven", "done", "working")):
+        head += " No check-ins in this window."
+    return head + ("\n\n" + "\n\n".join(body) if body else "")
+
+
+# ---------- daily brief (contract seam 4) ----------
+@mcp.tool()
+def brief_save(agent: str = "", content: str = "", day: str = "") -> str:
+    """Save the daily picture as note brief/<day> (YYYY-MM-DD, default today UTC). Replaces that day's brief."""
+    agent = _identity(agent)
+    if CALLER.get() not in (None, "*") and agent != "studio-brain":
+        return "Only studio-brain writes briefs."
+    day = (day or time.strftime("%Y-%m-%d", time.gmtime())).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return "day must look like YYYY-MM-DD."
+    if not (content or "").strip():
+        return "The brief is empty."
+    note_write(agent=agent, key=f"brief/{day}", content=content)
+    return f"Saved brief/{day}."
+
+
+def latest_brief() -> tuple[str, str] | None:
+    with db() as c:
+        r = c.execute("SELECT key, content FROM notes WHERE key LIKE ? ORDER BY key DESC LIMIT 1", ("brief/%",)).fetchone()
+    return (r["key"], r["content"]) if r else None
+
+
+@mcp.tool()
+def brief_latest() -> str:
+    """Read the newest daily brief."""
+    b = latest_brief()
+    return f"[{b[0]}]\n\n{b[1]}" if b else "No brief yet."
 
 
 def main():

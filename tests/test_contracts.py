@@ -1,0 +1,216 @@
+"""Contract tests for docs/studio-brain/CONTRACTS.md. Run: python -m pytest -q"""
+import hashlib
+import importlib
+import json
+import os
+import sys
+import time
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+MASTER = "master-test-key"
+MUSE = "muse-test-key"
+BRAIN = "brain-test-key"
+sha = lambda k: hashlib.sha256(k.encode()).hexdigest()
+
+
+@pytest.fixture()
+def hub(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIO_DB", str(tmp_path / "hub.db"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    pg = os.environ.get("TEST_DATABASE_URL")  # run the same contracts against Postgres
+    if pg:
+        import psycopg
+        with psycopg.connect(pg, autocommit=True) as c:
+            c.execute("DROP TABLE IF EXISTS agents, messages, cursors, tasks, task_log, notes, checkins")
+        monkeypatch.setenv("DATABASE_URL", pg)
+    monkeypatch.setenv("TRIO_EXPECTED_APPS", "claude-code,muse,cursor")
+    for m in ("server", "hosted"):
+        sys.modules.pop(m, None)
+    import server
+    return server
+
+
+# ---- seam 1: identity ----
+def test_master_or_local_can_act_as_anyone(hub):
+    assert "Welcome, muse" in hub.join(agent="Muse")
+
+
+def test_app_key_cannot_impersonate(hub):
+    tok = hub.CALLER.set("muse")
+    try:
+        assert "Checked in" in hub.checkin(state="working", summary="writing hooks")  # name filled in
+        with pytest.raises(Exception, match="belongs to muse"):
+            hub.checkin(agent="cursor", state="done", summary="fake")
+    finally:
+        hub.CALLER.reset(tok)
+    d = hub.board_data()
+    assert [r["agent"] for r in d["working"]] == ["muse"]
+
+
+def test_only_brain_writes_briefs(hub):
+    tok = hub.CALLER.set("muse")
+    try:
+        assert hub.brief_save(content="x") == "Only studio-brain writes briefs."
+        assert hub.note_write(key="brief/2026-12-05", content="x") == "Only studio-brain writes briefs."
+    finally:
+        hub.CALLER.reset(tok)
+    tok = hub.CALLER.set("studio-brain")
+    try:
+        assert hub.brief_save(content="Needs you: nothing", day="2026-12-05") == "Saved brief/2026-12-05."
+    finally:
+        hub.CALLER.reset(tok)
+    assert "Needs you: nothing" in hub.brief_latest()
+
+
+# ---- seam 2: checkin ----
+def test_checkin_validation(hub):
+    assert hub.checkin(agent="muse", state="finished", summary="x").startswith("Invalid state")
+    assert hub.checkin(agent="muse", state="done", summary="  ") == "A check-in needs a summary."
+    assert "too long" in hub.checkin(agent="muse", state="done", summary="x" * 2001)
+
+
+@pytest.mark.parametrize("proof,kind", [
+    ("", "none"), ("https://github.com/a/b/pull/3", "url"), ("f1d7743", "commit"),
+    ("renders/clip3.mp4", "file"), ("final.mp4", "file"), ("trust me", "weak"),
+    ("T12", "task"), ("note:video-3/shots", "note"),
+])
+def test_proof_kinds(hub, proof, kind):
+    assert hub._proof_kind(proof) == kind
+
+
+def test_done_without_proof_is_kept_and_flagged(hub):
+    out = hub.checkin(agent="cursor", state="done", summary="fixed login")
+    assert "done without proof" in out
+    out2 = hub.checkin(agent="cursor", state="done", summary="fixed nav", proof="trust me")
+    assert "weak proof" in out2
+    hub.checkin(agent="claude-code", state="done", summary="hub v2", proof="https://example.com/pr/1")
+    d = hub.board_data()
+    assert [r["summary"] for r in d["done_unproven"]] == ["fixed login", "fixed nav"]
+    assert [r["summary"] for r in d["done"]] == ["hub v2"]
+
+
+def test_checkin_moves_task(hub):
+    hub.task_create(agent="ticket-writer", title="Shot list for video 3", assignee="video-runner")
+    hub.checkin(agent="video-runner", state="stuck", summary="pod out of memory", task_id=1)
+    assert "[blocked]" in hub.task_list()
+    hub.checkin(agent="video-runner", state="done", summary="clip rendered", proof="https://x.y/clip.mp4", task_id=1)
+    assert "[review]" in hub.task_list()  # never straight to done
+    assert "check-in #2 (done)" in hub.task_get(1)
+    assert hub.checkin(agent="muse", state="working", summary="x", task_id=99) == "No task T99."
+
+
+# ---- seam 3: board ----
+def test_board_latest_per_project_and_needs_trizzy(hub):
+    hub.checkin(agent="muse", project="Video-3", state="stuck", summary="need lyrics")
+    hub.checkin(agent="muse", project="video-3", state="working", summary="got lyrics, drafting")
+    hub.checkin(agent="grok-bot", state="needs_help", summary="which voice?", needs_trizzy="Pick voice A or B")
+    hub.checkin(agent="claude-code", state="working", summary="tests", needs_trizzy="Add DATABASE_URL")
+    d = hub.board_data()
+    assert d["stuck"] == []  # muse moved on
+    assert [r["summary"] for r in d["working"]] == ["got lyrics, drafting", "tests"]
+    assert [r["agent"] for r in d["needs_trizzy"]] == ["grok-bot", "claude-code"]
+    assert [q["agent"] for q in d["quiet"]] == ["cursor"]
+    assert set(d) == {"window_hours", "generated_at", "needs_trizzy", "stuck", "done_unproven",
+                      "done", "working", "blocked_tasks", "quiet"}
+    text = hub.board()
+    assert text.index("== Needs Trizzy ==") < text.index("== In progress ==") < text.index("== Quiet")
+    assert json.loads(hub.board(format="json"))["window_hours"] == 24
+
+
+def test_board_window(hub):
+    hub.checkin(agent="muse", state="done", summary="old", proof="a.mp3")
+    with hub.db() as c:
+        c.execute("UPDATE checkins SET ts=?", (time.time() - 30 * 3600,))
+    assert hub.board_data(24)["done"] == []
+    assert len(hub.board_data(48)["done"]) == 1
+    assert "No check-ins" in hub.board(24)
+
+
+def test_status_shows_blocked_tasks(hub):
+    hub.task_create(agent="muse", title="mix")
+    hub.task_update(agent="muse", task_id=1, status="blocked")
+    out = hub.status(agent="muse")
+    assert "T1 [blocked] mix" in out.split("== Unfinished tasks (blocked first) ==")[1]
+    assert "T1 mix (unassigned" in hub.board().split("== Blocked tasks ==")[1]
+
+
+# ---- seam 1 + 4 over HTTP (the real hosted app) ----
+def _hosted(monkeypatch):
+    monkeypatch.setenv("TRIO_TOKEN_SHA256", sha(MASTER))
+    monkeypatch.setenv("TRIO_APP_KEYS", f"muse={sha(MUSE)},studio-brain={sha(BRAIN)}")
+    sys.modules.pop("hosted", None)
+    return importlib.import_module("hosted")
+
+
+def _rpc(client, key, name, args, headers=None):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+    h = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+    h.update(headers or {})
+    url = f"/k/{key}/mcp" if key else "/mcp"
+    r = client.post(url, json=body, headers=h)
+    assert r.status_code == 200, r.text
+    res = r.json()["result"]
+    return "".join(c.get("text", "") for c in res["content"]), res.get("isError", False)
+
+
+@pytest.fixture()
+def client(hub, monkeypatch):
+    import httpx
+    hosted = _hosted(monkeypatch)
+    transport = httpx.ASGITransport(app=hosted.app)
+
+    class Sync:
+        """Tiny sync wrapper over the async ASGI client."""
+        def __init__(self):
+            import anyio
+            self._anyio = anyio
+
+        def _go(self, method, url, **kw):
+            async def run():
+                async with httpx.AsyncClient(transport=transport, base_url="http://hub") as c:
+                    return await c.request(method, url, **kw)
+            return self._anyio.run(run)
+
+        def get(self, url, **kw):
+            return self._go("GET", url, **kw)
+
+        def post(self, url, **kw):
+            return self._go("POST", url, **kw)
+
+    return Sync()
+
+
+def test_http_keys_and_identity(client):
+    assert client.get("/health").status_code == 200
+    assert client.get("/k/wrong/brief").status_code == 401
+    text, err = _rpc(client, MUSE, "checkin", {"state": "working", "summary": "hooks"})
+    assert "Checked in" in text and not err
+    text, err = _rpc(client, MUSE, "checkin", {"agent": "cursor", "state": "done", "summary": "fake"})
+    assert err and "belongs to muse" in text
+    text, _ = _rpc(client, None, "board", {"format": "json"}, headers={"authorization": f"Bearer {BRAIN}"})
+    assert [r["agent"] for r in json.loads(text)["working"]] == ["muse"]
+    text, _ = _rpc(client, MASTER, "checkin", {"agent": "cursor", "state": "done", "summary": "real", "proof": "abc1234"})
+    assert "Checked in" in text
+
+
+def test_http_brief_route(client):
+    assert client.get(f"/k/{MASTER}/brief").text == "No brief yet.\n"
+    text, _ = _rpc(client, MUSE, "brief_save", {"content": "hi"})
+    assert text == "Only studio-brain writes briefs."
+    text, _ = _rpc(client, BRAIN, "brief_save", {"content": "Needs you:\n- pick voice", "day": "2026-12-05"})
+    assert text == "Saved brief/2026-12-05."
+    r = client.get(f"/k/{MUSE}/brief")
+    assert r.status_code == 200 and r.text.startswith("brief/2026-12-05") and "pick voice" in r.text
+
+
+def test_bad_app_keys_fail_loudly(hub, monkeypatch):
+    monkeypatch.setenv("TRIO_TOKEN_SHA256", sha(MASTER))
+    monkeypatch.setenv("TRIO_APP_KEYS", "muse=plaintextkey")
+    sys.modules.pop("hosted", None)
+    with pytest.raises(SystemExit, match="not name=sha256hex"):
+        importlib.import_module("hosted")

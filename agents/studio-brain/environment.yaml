@@ -1,0 +1,5 @@
+# Studio Brain's sandbox. No open internet: only the MCP servers the agent declares.
+name: studio-brain-env
+config:
+  type: cloud
+  networking: {type: limited, allow_mcp_servers: true}
