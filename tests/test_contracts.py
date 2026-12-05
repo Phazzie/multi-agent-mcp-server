@@ -57,6 +57,7 @@ def test_only_brain_writes_briefs(hub):
     try:
         assert hub.brief_save(content="x") == "Only studio-brain writes briefs."
         assert hub.note_write(key="brief/2026-12-05", content="x") == "Only studio-brain writes briefs."
+        assert hub.note_write(key="Brief/2099-01-01", content="x") == "Only studio-brain writes briefs."
     finally:
         hub.CALLER.reset(tok)
     tok = hub.CALLER.set("studio-brain")
@@ -208,9 +209,10 @@ def test_http_brief_route(client):
     assert r.status_code == 200 and r.text.startswith("brief/2026-12-05") and "pick voice" in r.text
 
 
-def test_bad_app_keys_fail_loudly(hub, monkeypatch):
+@pytest.mark.parametrize("raw,msg", [("muse=plaintextkey", "not name=sha256hex"), (f"*={sha(MUSE)}", "a-z, 0-9")])
+def test_bad_app_keys_fail_loudly(hub, monkeypatch, raw, msg):
     monkeypatch.setenv("TRIO_TOKEN_SHA256", sha(MASTER))
-    monkeypatch.setenv("TRIO_APP_KEYS", "muse=plaintextkey")
+    monkeypatch.setenv("TRIO_APP_KEYS", raw)
     sys.modules.pop("hosted", None)
-    with pytest.raises(SystemExit, match="not name=sha256hex"):
+    with pytest.raises(SystemExit, match=msg):
         importlib.import_module("hosted")

@@ -53,6 +53,7 @@ def test_environment_vault_memory_deployment():
     assert dep["agent"] == "./agent.md" and dep["environment_id"] == "./environment.yaml"
     assert dep["schedule"] == {"type": "cron", "expression": "0 8 * * *", "timezone": "America/Detroit"}
     assert dep["budget"] == {"type": "limit", "max_list_cost": {"amount": "100", "currency": "USD"}}
+    assert dep["resources"] == [{"path": "./memory_store-notes.yaml", "access": "read_write"}]
     ev = dep["initial_events"]
     assert len(ev) == 1 and ev[0]["type"] == "user.define_outcome" and ev[0]["rubric"]["content"].strip()
 

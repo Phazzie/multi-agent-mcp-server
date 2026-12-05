@@ -337,7 +337,7 @@ def note_write(agent: str = "", key: str = "", content: str = "", append: bool =
     agent = _identity(agent)
     if not key.strip():
         return "A note needs a key."
-    if key.startswith("brief/") and CALLER.get() not in (None, "*", "studio-brain"):
+    if key.strip().lower().startswith("brief/") and CALLER.get() not in (None, "*", "studio-brain"):
         return "Only studio-brain writes briefs."
     now = time.time()
     with db() as c:
@@ -526,7 +526,7 @@ def brief_save(agent: str = "", content: str = "", day: str = "") -> str:
 
 def latest_brief() -> tuple[str, str] | None:
     with db() as c:
-        r = c.execute("SELECT key, content FROM notes WHERE key LIKE ? ORDER BY key DESC LIMIT 1", ("brief/%",)).fetchone()
+        r = c.execute("SELECT key, content FROM notes WHERE substr(key, 1, 6) = ? ORDER BY key DESC LIMIT 1", ("brief/",)).fetchone()
     return (r["key"], r["content"]) if r else None
 
 

@@ -48,6 +48,8 @@ def _parse_app_keys(raw: str) -> dict[str, str]:
         name, digest = name.strip().lower(), digest.strip().lower()
         if not sep or not name or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             raise SystemExit(f"TRIO_APP_KEYS entry is not name=sha256hex: {part[:20]}...")
+        if not all(ch in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in name):
+            raise SystemExit(f"TRIO_APP_KEYS name must be a-z, 0-9 or '-': {name[:20]}")
         out[digest] = name
     return out
 

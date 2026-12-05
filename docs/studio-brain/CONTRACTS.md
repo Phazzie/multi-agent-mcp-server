@@ -75,7 +75,7 @@ board(since_hours=24, format="text") -> str
 
 ```json
 {
-  "window_hours": 24,
+  "window_hours": 24.0,
   "generated_at": 1765000000.0,
   "needs_trizzy":    [CheckIn],
   "stuck":           [CheckIn],

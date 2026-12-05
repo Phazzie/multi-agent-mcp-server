@@ -4,7 +4,7 @@ agent: ./agent.md
 environment_id: ./environment.yaml
 vault_ids: []          # filled in with the vlt_... ID after the first apply (SETUP.md step 4)
 resources:
-  - ./memory_store-notes.yaml
+  - {path: ./memory_store-notes.yaml, access: read_write}
 schedule: {type: cron, expression: "0 8 * * *", timezone: America/Detroit}
 budget: {type: limit, max_list_cost: {amount: "100", currency: USD}}   # $1.00 cap per run
 initial_events:
