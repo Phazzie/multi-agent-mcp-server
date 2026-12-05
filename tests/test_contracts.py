@@ -117,7 +117,7 @@ def test_board_latest_per_project_and_needs_trizzy(hub):
     assert [r["agent"] for r in d["needs_trizzy"]] == ["grok-bot", "claude-code"]
     assert [q["agent"] for q in d["quiet"]] == ["cursor"]
     assert set(d) == {"window_hours", "generated_at", "needs_trizzy", "stuck", "done_unproven",
-                      "done", "working", "blocked_tasks", "quiet"}
+                      "done", "working", "blocked_tasks", "quiet", "pods_open"}
     text = hub.board()
     assert text.index("== Needs Trizzy ==") < text.index("== In progress ==") < text.index("== Quiet")
     assert json.loads(hub.board(format="json"))["window_hours"] == 24
@@ -207,6 +207,59 @@ def test_http_brief_route(client):
     assert text == "Saved brief/2026-12-05."
     r = client.get(f"/k/{MUSE}/brief")
     assert r.status_code == 200 and r.text.startswith("brief/2026-12-05") and "pick voice" in r.text
+
+
+def test_http_post_checkin(client):
+    """Seam 2 over plain HTTP: what the ticket writer and video runner use."""
+    ok = {"state": "working", "summary": "plan ready", "project": "Vid-1", "stage": "plan_ready",
+          "details": {"session_id": "s1", "spend_usd": {"pods": 0, "agents_est": 0.4}}}
+    r = client.post("/checkin", json=ok, headers={"authorization": f"Bearer {MUSE}"})
+    assert r.status_code == 200 and r.json()["ok"] and r.json()["id"] == 1, r.text
+    r = client.post(f"/k/{MUSE}/checkin", json={"state": "done", "summary": "cut", "proof": "https://x.test/v.mp4"})
+    assert r.json()["proof_kind"] == "url"
+    assert client.post("/checkin", json=ok).status_code == 401
+    assert client.get(f"/k/{MUSE}/checkin").status_code == 405
+    bad = [({"state": "nope", "summary": "x"}, 400), ({"state": "working"}, 400),
+           ({"state": "working", "summary": "x", "colour": 1}, 400),
+           ({"state": "working", "summary": "x", "details": [1]}, 400),
+           ({"state": "working", "summary": "x", "task_id": 99}, 400),
+           ({"agent": "cursor", "state": "done", "summary": "fake"}, 403)]
+    for body, code in bad:
+        r = client.post(f"/k/{MUSE}/checkin", json=body)
+        assert r.status_code == code and not r.json()["ok"], (body, r.text)
+    r = client.post(f"/k/{MUSE}/checkin", content=b"not json")
+    assert r.status_code == 400
+    r = client.post(f"/k/{MASTER}/checkin", json={"state": "working", "summary": "x"})
+    assert r.status_code == 400  # the master key must say who it is
+    text, _ = _rpc(client, BRAIN, "board", {"format": "json"})
+    d = json.loads(text)
+    assert d["done"][0]["agent"] == "muse"
+    w = client.post(f"/k/{MASTER}/checkin", json={"agent": "muse", "state": "working", "summary": "again",
+                                                   "project": "vid-1", "stage": "launched",
+                                                   "details": {"pods": 1}})
+    assert w.status_code == 200
+    text, _ = _rpc(client, BRAIN, "board", {"format": "json"})
+    row = json.loads(text)["working"][0]
+    assert row["stage"] == "launched" and row["details"] == {"pods": 1} and row["project"] == "vid-1"
+    assert "<launched>" in _rpc(client, BRAIN, "board", {})[0]
+
+
+def test_pods_open(hub):
+    v = dict(agent="video-agents", state="working")
+    hub.checkin(**v, project="vid-1", stage="launched", summary="2 pods up")
+    hub.checkin(**v, project="vid-1", stage="clip_done", summary="clip 1")
+    hub.checkin(**v, project="vid-2", stage="launched", summary="1 pod up")
+    hub.checkin(**v, project="vid-2", stage="pod_deleted", summary="pod gone")
+    with hub.db() as c:  # a launch 30 hours ago still counts, whatever the window
+        c.execute("INSERT INTO checkins(agent, project, state, summary, stage, ts) VALUES(?,?,?,?,?,?)",
+                  ("video-agents", "vid-0", "working", "old pod", "launched", time.time() - 30 * 3600))
+    assert sorted(r["project"] for r in hub.board_data()["pods_open"]) == ["vid-0", "vid-1"]
+    assert "== Pods launched with no pod_deleted since ==" in hub.board()
+
+
+def test_details_limits(hub):
+    assert "too long" in hub.checkin(agent="muse", state="working", summary="x", details=json.dumps({"a": "b" * 5000}))
+    assert "JSON object" in hub.checkin(agent="muse", state="working", summary="x", details="{bad")
 
 
 @pytest.mark.parametrize("raw,msg", [("muse=plaintextkey", "not name=sha256hex"), (f"*={sha(MUSE)}", "a-z, 0-9")])

@@ -3,7 +3,7 @@
 Copy everything inside the box into each app (Claude Code, Muse, Grok Bot, Cursor, Claude in
 Duet, and the managed agents) as a system prompt, custom instructions, or the first message.
 Change `<YOUR NAME>` to that app's hub name: `claude-code`, `muse`, `grok-bot`, `cursor`,
-`claude-duet`, `ticket-writer` or `video-<role>`. Connect the `trio-hub` MCP server to the app
+`claude-duet`, `ticket-writer` or `video-agents`. Connect the `trio-hub` MCP server to the app
 first, using that app's own key (see README and docs/studio-brain/SETUP.md).
 
 ```text

@@ -12,7 +12,7 @@ import sys
 
 APPS = sys.argv[1:] or [
     "claude-code", "muse", "grok-bot", "cursor", "claude-duet",
-    "studio-brain", "ticket-writer", "video-runner",
+    "studio-brain", "ticket-writer", "video-agents",
 ]
 
 pairs = []

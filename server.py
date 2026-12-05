@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS checkins (
   id {serial}, agent TEXT NOT NULL, project TEXT, state TEXT NOT NULL,
   summary TEXT NOT NULL, proof TEXT, needs_trizzy TEXT, task_id INTEGER,
-  ts DOUBLE PRECISION NOT NULL);
+  stage TEXT, details TEXT, ts DOUBLE PRECISION NOT NULL);
 """
 SCHEMA = _SCHEMA.format(serial="SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT")
 
@@ -390,37 +390,54 @@ def status(agent: str = "") -> str:
 
 
 # ---------- check-ins (contract seam 2) ----------
-@mcp.tool()
-def checkin(agent: str = "", state: str = "", summary: str = "", project: str = "",
-            proof: str = "", needs_trizzy: str = "", task_id: int = 0) -> str:
-    """Report what you're doing so Studio Brain and Trizzy see it.
-    state: working | done | stuck | needs_help. summary: what happened, in plain words.
-    proof: for done, a link, commit hash or file path that shows the work.
-    needs_trizzy: the exact question or action only Trizzy can do (leave empty if none).
-    task_id: the board task this is about, if any."""
+class CheckinError(ValueError):
+    """A check-in that breaks contract seam 2. The message says what to fix."""
+
+
+def record_checkin(agent: str = "", state: str = "", summary: str = "", project: str = "",
+                   proof: str = "", needs_trizzy: str = "", task_id: int = 0,
+                   stage: str = "", details=None) -> dict:
+    """Store one check-in (contract seam 2). Used by the MCP tool and by POST /checkin.
+    Returns {"id", "state", "proof_kind", "message"}; raises CheckinError on bad input."""
     agent = _identity(agent)
     state = (state or "").strip().lower()
     if state not in CHECKIN_STATES:
-        return f"Invalid state. Use one of: {', '.join(CHECKIN_STATES)}"
+        raise CheckinError(f"Invalid state. Use one of: {', '.join(CHECKIN_STATES)}")
     summary = (summary or "").strip()
     if not summary:
-        return "A check-in needs a summary."
+        raise CheckinError("A check-in needs a summary.")
     if len(summary) > 2000:
-        return "Summary is too long (2000 characters max). Put long output in a note and link it."
+        raise CheckinError("Summary is too long (2000 characters max). Put long output in a note and link it.")
+    stage = (stage or "").strip().lower()[:60] or None
+    if details in (None, "", {}):
+        details = None
+    else:
+        if isinstance(details, str):
+            try:
+                details = json.loads(details)
+            except ValueError:
+                raise CheckinError("details must be a JSON object.") from None
+        if not isinstance(details, dict):
+            raise CheckinError("details must be a JSON object.")
+        details = json.dumps(details, separators=(",", ":"))
+        if len(details) > 4000:
+            raise CheckinError("details is too long (4000 characters max).")
+    try:
+        task_id = int(task_id or 0)
+    except (TypeError, ValueError):
+        raise CheckinError("task_id must be a number.") from None
     project = (project or "").strip().lower() or None
     proof = (proof or "").strip() or None
     needs = (needs_trizzy or "").strip() or None
     now = time.time()
     with db() as c:
         _touch(c, agent)
-        if task_id:
-            t = c.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
-            if not t:
-                return f"No task T{task_id}."
+        if task_id and not c.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone():
+            raise CheckinError(f"No task T{task_id}.")
         cid = c.execute(
-            "INSERT INTO checkins(agent, project, state, summary, proof, needs_trizzy, task_id, ts) "
-            "VALUES(?,?,?,?,?,?,?,?) RETURNING id",
-            (agent, project, state, summary, proof, needs, task_id or None, now),
+            "INSERT INTO checkins(agent, project, state, summary, proof, needs_trizzy, task_id, stage, details, ts) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+            (agent, project, state, summary, proof, needs, task_id or None, stage, details, now),
         ).fetchone()["id"]
         if task_id:
             new_status = {"stuck": "blocked", "needs_help": "blocked", "done": "review"}.get(state)
@@ -430,18 +447,37 @@ def checkin(agent: str = "", state: str = "", summary: str = "", project: str = 
                 c.execute("UPDATE tasks SET updated=? WHERE id=?", (now, task_id))
             note = f"check-in #{cid} ({state}): {summary}" + (f" | proof: {proof}" if proof else "")
             c.execute("INSERT INTO task_log(task_id, agent, note, ts) VALUES(?,?,?,?)", (task_id, agent, note, now))
-    out = f"Checked in #{cid} ({state})."
-    if state == "done" and _proof_kind(proof or "") in ("none", "weak"):
-        out += ('\nNo proof given: this shows as "done without proof" until you add a link, commit or file.'
+    kind = _proof_kind(proof or "")
+    msg = f"Checked in #{cid} ({state})."
+    if state == "done" and kind in ("none", "weak"):
+        msg += ('\nNo proof given: this shows as "done without proof" until you add a link, commit or file.'
                 if not proof else '\nThat proof is not a link, commit or file path, so it shows as "weak proof".')
-    return out
+    return {"id": cid, "state": state, "proof_kind": kind, "message": msg}
+
+
+@mcp.tool()
+def checkin(agent: str = "", state: str = "", summary: str = "", project: str = "",
+            proof: str = "", needs_trizzy: str = "", task_id: int = 0,
+            stage: str = "", details: str = "") -> str:
+    """Report what you're doing so Studio Brain and Trizzy see it.
+    state: working | done | stuck | needs_help. summary: what happened, in plain words.
+    proof: for done, a link, commit hash, file path, T<task> or note:<key> that shows the work.
+    needs_trizzy: the exact question or action only Trizzy can do (leave empty if none).
+    task_id: the board task this is about, if any.
+    stage: optional short label for where you are, e.g. plan_ready or gate:checker.
+    details: optional JSON object with extra facts, e.g. {"spend_usd": 1.2, "links": [...]}."""
+    try:
+        return record_checkin(agent, state, summary, project, proof, needs_trizzy, task_id, stage, details)["message"]
+    except CheckinError as e:
+        return str(e)
 
 
 def _checkin_dict(r) -> dict:
     return {
         "id": r["id"], "agent": r["agent"], "project": r["project"] or "", "state": r["state"],
         "summary": r["summary"], "proof": r["proof"] or "", "proof_kind": _proof_kind(r["proof"] or ""),
-        "needs_trizzy": r["needs_trizzy"] or "", "task_id": r["task_id"] or 0, "ts": r["ts"],
+        "needs_trizzy": r["needs_trizzy"] or "", "task_id": r["task_id"] or 0,
+        "stage": r["stage"] or "", "details": json.loads(r["details"]) if r["details"] else {}, "ts": r["ts"],
     }
 
 
@@ -455,6 +491,12 @@ def board_data(since_hours: float = 24) -> dict:
         blocked = c.execute("SELECT id, title, assignee, updated FROM tasks WHERE status='blocked' ORDER BY id").fetchall()
         last_seen = {r["agent"]: r["ts"] for r in c.execute(
             "SELECT agent, MAX(ts) AS ts FROM checkins GROUP BY agent").fetchall()}
+        pod_rows = [_checkin_dict(r) for r in c.execute(  # a week back, whatever the window, since a pod bills by the hour
+            "SELECT * FROM checkins WHERE ts >= ? AND stage IN ('launched', 'pod_deleted') ORDER BY id",
+            (now - 7 * 86400,)).fetchall()]
+    pods: dict = {}
+    for r in pod_rows:
+        pods[(r["agent"], r["project"])] = r
     latest: dict = {}
     for r in rows:  # ordered by id, so the last one wins
         latest[(r["agent"], r["project"])] = r
@@ -473,11 +515,13 @@ def board_data(since_hours: float = 24) -> dict:
         "blocked_tasks": [{"id": t["id"], "title": t["title"], "assignee": t["assignee"] or "", "updated": t["updated"]}
                           for t in blocked],
         "quiet": [{"agent": a, "last_checkin": last_seen.get(a)} for a in expected if a not in active],
+        "pods_open": [r for r in pods.values() if r["stage"] == "launched"],
     }
 
 
 def _line(r: dict) -> str:
     proj = f" [{r['project']}]" if r["project"] else ""
+    proj += f" <{r['stage']}>" if r["stage"] else ""
     task = f" (T{r['task_id']})" if r["task_id"] else ""
     proof = f" proof: {r['proof']}" if r["proof"] else ""
     ask = f" NEEDS YOU: {r['needs_trizzy']}" if r["needs_trizzy"] else ""
@@ -487,12 +531,14 @@ def _line(r: dict) -> str:
 @mcp.tool()
 def board(since_hours: float = 24, format: str = "text") -> str:
     """The check-in board for the last `since_hours`: what needs Trizzy, what's stuck, done without proof,
-    done, in progress, blocked tasks and apps that went quiet. format: text | json."""
+    done, in progress, blocked tasks, apps that went quiet, and pods launched with no pod_deleted
+    check-in in the last 7 days. format: text | json."""
     d = board_data(since_hours)
     if format == "json":
         return json.dumps(d)
     sections = [
         ("Needs Trizzy", [_line(r) for r in d["needs_trizzy"]]),
+        ("Pods launched with no pod_deleted since", [_line(r) for r in d["pods_open"]]),
         ("Stuck", [_line(r) for r in d["stuck"]]),
         ("Done without proof", [_line(r) + f" ({r['proof_kind']} proof)" for r in d["done_unproven"]]),
         ("Done", [_line(r) for r in d["done"]]),
@@ -503,7 +549,7 @@ def board(since_hours: float = 24, format: str = "text") -> str:
     ]
     body = [f"== {name} ==\n" + "\n".join(lines) for name, lines in sections if lines]
     head = f"Board for the last {d['window_hours']:g}h."
-    if not any(d[k] for k in ("needs_trizzy", "stuck", "done_unproven", "done", "working")):
+    if not any(d[k] for k in ("needs_trizzy", "stuck", "done_unproven", "done", "working", "pods_open")):
         head += " No check-ins in this window."
     return head + ("\n\n" + "\n\n".join(body) if body else "")
 

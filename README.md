@@ -10,6 +10,8 @@ A small MCP server that gives several AI agents (Claude, Duet, Muse, Grokbot, or
   which shows what needs Trizzy, what's stuck, what's "done without proof", and which apps went quiet.
 - **Daily brief:** `brief_save` / `brief_latest`, written each morning by the Studio Brain managed
   agent ([agents/studio-brain](agents/studio-brain)); also readable at `/k/<KEY>/brief`.
+- **Check-ins over plain HTTP:** `POST /checkin` with `Authorization: Bearer <app key>` and a JSON body,
+  for agent runners that don't speak MCP (see [CONTRACTS.md](docs/studio-brain/CONTRACTS.md), seam 2).
 
 Contracts for all of this: [docs/studio-brain/CONTRACTS.md](docs/studio-brain/CONTRACTS.md).
 Turning it on: [docs/studio-brain/SETUP.md](docs/studio-brain/SETUP.md).

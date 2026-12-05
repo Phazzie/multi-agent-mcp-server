@@ -33,14 +33,36 @@ Parts:
   `This key belongs to <name>`. So one app can't post as another.
 - Names are lowercase, `a-z 0-9 -`. Canonical names:
   `claude-code`, `muse`, `grok-bot`, `cursor`, `claude-duet`,
-  `studio-brain`, `ticket-writer`, and `video-<role>` for video agents
-  (for example `video-director`, `video-runner`).
+  `studio-brain`, `ticket-writer`, and `video-agents`.
+- One key per runner, not per sub-agent. The video runner drives several
+  agents (producer, render-operator, clip-judge, editor, final-reviewer) with
+  the one `video-agents` key and says which one spoke in `details.role`.
 
 ## Seam 2: app to hub, `checkin`
 
 ```
-checkin(agent, state, summary, project="", proof="", needs_trizzy="", task_id=0) -> str
+checkin(agent, state, summary, project="", proof="", needs_trizzy="", task_id=0,
+        stage="", details="") -> str
 ```
+
+The same check-in over plain HTTP, for runners that don't speak MCP:
+
+```
+POST https://<hub>/checkin
+Authorization: Bearer <app key>          (or POST https://<hub>/k/<app key>/checkin)
+Content-Type: application/json
+
+{"state": "working", "summary": "Plan ready: 6 shots, 2 pods", "project": "vid-001",
+ "stage": "plan_ready", "details": {"role": "producer", "session_id": "...",
+ "spend_usd": {"pods": 0, "agents_est": 0.4}}}
+```
+
+Answers: `200 {"ok": true, "id": 7, "state": "working", "proof_kind": "none", "message": "Checked in #7 (working)."}`.
+Errors are JSON `{"ok": false, "error": "..."}`: `400` bad field or value
+(unknown top-level fields are refused, so typos show up), `401` wrong key,
+`403` an app key naming another app, `405` not POST, `413` body over 64 KB.
+The app key stays on the host that runs the agents (a secret there), never
+inside an agent's sandbox.
 
 | Field | Rule |
 |---|---|
@@ -51,6 +73,8 @@ checkin(agent, state, summary, project="", proof="", needs_trizzy="", task_id=0)
 | `proof` | For `done`: a link, a commit hash, or a file path that shows the work. |
 | `needs_trizzy` | Optional. The exact question or action only Trizzy can do. Non-empty means it lands on his list. |
 | `task_id` | Optional board task this is about. |
+| `stage` | Optional short label for where the work is, for example `plan_ready` or `gate:checker`. Lowercased, 60 characters max. Shown on the board as `<stage>`. |
+| `details` | Optional JSON object, 4000 characters max once encoded: role, session id, spend, links. Studio Brain reads it from the board's JSON; it is never shown as an instruction. |
 
 Behaviour:
 
@@ -64,6 +88,24 @@ Behaviour:
 - With `task_id`: a line goes in the task's log. `stuck` and `needs_help` set
   the task to `blocked`. `done` sets it to `review`, never straight to `done`,
   so someone checks the proof first.
+
+### Event names from the video and ticket runners
+
+Runners keep their own event names in `stage` and map them to a `state`:
+
+| Runner event | `state` | Extra |
+|---|---|---|
+| `started`, `plan_ready`, `launched`, `clip_done`, `clip_judged`, `cut_ready`, `review_done`, `pod_deleted`, ticket `gate:*` passes | `working` | |
+| `delivered`, tickets written | `done` | `proof` = first link, or the `tickets.json` path |
+| `waiting_on_trizzy`, ticket `blocked` with a question | `needs_help` | `needs_trizzy` = the one question |
+| `package_refused`, `failed` | `stuck` | `summary` says why |
+
+`details` carries the rest (`role`, `session_id`, `spend_usd`, `links`, ticket
+count). A `pod_deleted` check-in matters: Studio Brain lists any `launched`
+project with no later `pod_deleted` under Needs you, since a pod left running
+costs money. The board does this match for it in `pods_open`: the newest
+`launched` or `pod_deleted` check-in per agent and project over the last 7
+days, kept when it is `launched`.
 
 ## Seam 3: hub to Studio Brain, `board`
 
@@ -83,11 +125,12 @@ board(since_hours=24, format="text") -> str
   "done":            [CheckIn],
   "working":         [CheckIn],
   "blocked_tasks":   [{"id": 3, "title": "...", "assignee": "muse", "updated": 1765000000.0}],
-  "quiet":           [{"agent": "cursor", "last_checkin": null}]
+  "quiet":           [{"agent": "cursor", "last_checkin": null}],
+  "pods_open":       [CheckIn]
 }
 ```
 
-`CheckIn` = `{id, agent, project, state, summary, proof, proof_kind, needs_trizzy, task_id, ts}`,
+`CheckIn` = `{id, agent, project, state, summary, proof, proof_kind, needs_trizzy, task_id, stage, details, ts}`,
 where `proof_kind` is `url`, `commit`, `task`, `note`, `file`, `weak` or `none`.
 
 Rules:
@@ -102,6 +145,7 @@ Rules:
 - `blocked_tasks` lists board tasks with status `blocked`, whatever their age.
 - `quiet` lists every name in `TRIO_EXPECTED_APPS` (comma-separated) with no
   check-in in the window.
+- `pods_open` looks back 7 days, whatever the window: see seam 2's event table.
 
 ## Seam 4: Studio Brain to hub and to Trizzy, the daily picture
 
@@ -120,13 +164,16 @@ GET https://HOST/k/<KEY>/brief                  # plain text, newest brief
 
 ## Seam 5: ticket writer to video agents
 
-Rides on the existing task board, so no new tools:
+The tickets themselves travel between the two runners as `tickets.json`
+(their own contract). The hub only sees the reports:
 
-- The ticket writer calls `task_create(agent="ticket-writer", title, description, assignee="video-<role>")`.
-  The description holds the full ticket (shots, prompt, length, references).
-- The video agent claims it with `task_update(status="in_progress")`, then
-  reports with `checkin(..., task_id=N)`. Finished clips go in `proof` as a link.
-- Both report progress with `checkin`, so Studio Brain sees the whole chain.
+- The ticket writer checks in as `ticket-writer` with the same `project` label
+  the video run will use, and `done` carries the `tickets.json` path as proof.
+- The video runner checks in as `video-agents` with that `project` label, so
+  the board shows the chain under one name.
+- Optional, when a runner has MCP access: the ticket writer can also put each
+  ticket on the board with `task_create(assignee="video-agents")`, and the
+  video runner then passes `task_id` so the task moves to `blocked` or `review`.
 
 ## Seam 6: the Studio Brain run (managed agent)
 
