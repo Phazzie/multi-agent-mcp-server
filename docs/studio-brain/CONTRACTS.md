@@ -33,10 +33,10 @@ Parts:
   `This key belongs to <name>`. So one app can't post as another.
 - Names are lowercase, `a-z 0-9 -`. Canonical names:
   `claude-code`, `muse`, `grok-bot`, `cursor`, `claude-duet`,
-  `studio-brain`, `ticket-writer`, and `video-agents`.
+  `studio-brain`, `ticket-writer`, and `video-runner`.
 - One key per runner, not per sub-agent. The video runner drives several
   agents (producer, render-operator, clip-judge, editor, final-reviewer) with
-  the one `video-agents` key and says which one spoke in `details.role`.
+  the one `video-runner` key and says which one spoke in `details.role`.
 
 ## Seam 2: app to hub, `checkin`
 
@@ -169,10 +169,10 @@ The tickets themselves travel between the two runners as `tickets.json`
 
 - The ticket writer checks in as `ticket-writer` with the same `project` label
   the video run will use, and `done` carries the `tickets.json` path as proof.
-- The video runner checks in as `video-agents` with that `project` label, so
+- The video runner checks in as `video-runner` with that `project` label, so
   the board shows the chain under one name.
 - Optional, when a runner has MCP access: the ticket writer can also put each
-  ticket on the board with `task_create(assignee="video-agents")`, and the
+  ticket on the board with `task_create(assignee="video-runner")`, and the
   video runner then passes `task_id` so the task moves to `blocked` or `review`.
 
 ## Seam 6: the Studio Brain run (managed agent)

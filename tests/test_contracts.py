@@ -245,14 +245,14 @@ def test_http_post_checkin(client):
 
 
 def test_pods_open(hub):
-    v = dict(agent="video-agents", state="working")
+    v = dict(agent="video-runner", state="working")
     hub.checkin(**v, project="vid-1", stage="launched", summary="2 pods up")
     hub.checkin(**v, project="vid-1", stage="clip_done", summary="clip 1")
     hub.checkin(**v, project="vid-2", stage="launched", summary="1 pod up")
     hub.checkin(**v, project="vid-2", stage="pod_deleted", summary="pod gone")
     with hub.db() as c:  # a launch 30 hours ago still counts, whatever the window
         c.execute("INSERT INTO checkins(agent, project, state, summary, stage, ts) VALUES(?,?,?,?,?,?)",
-                  ("video-agents", "vid-0", "working", "old pod", "launched", time.time() - 30 * 3600))
+                  ("video-runner", "vid-0", "working", "old pod", "launched", time.time() - 30 * 3600))
     assert sorted(r["project"] for r in hub.board_data()["pods_open"]) == ["vid-0", "vid-1"]
     assert "== Pods launched with no pod_deleted since ==" in hub.board()
 

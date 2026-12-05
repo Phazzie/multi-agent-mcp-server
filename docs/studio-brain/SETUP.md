@@ -32,7 +32,7 @@ It prints one key per app and a `TRIO_APP_KEYS=...` line. Then in Vercel, projec
 Settings, Environment Variables (Production):
 
 - `TRIO_APP_KEYS` = the printed line (fingerprints only, safe to store)
-- `TRIO_EXPECTED_APPS` = `claude-code,muse,grok-bot,cursor,claude-duet,ticket-writer,video-agents`
+- `TRIO_EXPECTED_APPS` = `claude-code,muse,grok-bot,cursor,claude-duet,ticket-writer,video-runner`
 
 Keep the master key you already have; it still works for anything you do by hand.
 
