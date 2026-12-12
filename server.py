@@ -12,6 +12,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -54,11 +55,14 @@ CREATE TABLE IF NOT EXISTS checkins (
   id {serial}, agent TEXT NOT NULL, project TEXT, state TEXT NOT NULL,
   summary TEXT NOT NULL, proof TEXT, needs_trizzy TEXT, task_id INTEGER,
   stage TEXT, details TEXT, ts DOUBLE PRECISION NOT NULL);
+CREATE INDEX IF NOT EXISTS checkins_ts ON checkins(ts);
+CREATE INDEX IF NOT EXISTS checkins_agent_ts ON checkins(agent, ts);
 """
 SCHEMA = _SCHEMA.format(serial="SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT")
 
 STATUSES = ("open", "in_progress", "blocked", "review", "done")
 CHECKIN_STATES = ("working", "done", "stuck", "needs_help")
+POD_STAGES = ("launched", "pod_deleted")
 
 # Who is calling. hosted.py sets this per request from the key that was sent:
 #   None or "*"  -> master key / local use: the caller may act as any name
@@ -83,7 +87,7 @@ def _proof_kind(proof: str) -> str:
     p = (proof or "").strip()
     if not p:
         return "none"
-    if re.match(r"^https?://\S+$", p):
+    if re.match(r"^https?://\S+$", p, re.IGNORECASE):
         return "url"
     if re.fullmatch(r"[0-9a-fA-F]{7,40}", p):
         return "commit"
@@ -133,8 +137,38 @@ def db():
         conn.close()
 
 
+# Names are lowercase since contract seam 1. Older hubs stored names as typed ("Muse"),
+# so fold those to lowercase once, or their messages and tasks would stop matching.
+_NAME_MIGRATION = [
+    "UPDATE messages SET sender = lower(sender) WHERE sender != lower(sender)",
+    "UPDATE messages SET recipient = lower(recipient) WHERE recipient != lower(recipient)",
+    "UPDATE tasks SET assignee = lower(assignee) WHERE assignee != lower(assignee)",
+    "UPDATE tasks SET created_by = lower(created_by) WHERE created_by != lower(created_by)",
+    "UPDATE task_log SET agent = lower(agent) WHERE agent != lower(agent)",
+]
+
+
+def _fold_keyed_names(conn, table: str, col: str):
+    """agents and cursors are keyed by name: rename a row where the lowercase name is free, else drop it."""
+    for r in conn.execute(f"SELECT {col} FROM {table} WHERE {col} != lower({col})").fetchall():
+        old = r[col]
+        if conn.execute(f"SELECT 1 FROM {table} WHERE {col} = ?", (old.lower(),)).fetchone():
+            conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))
+        else:
+            conn.execute(f"UPDATE {table} SET {col} = ? WHERE {col} = ?", (old.lower(), old))
+
+
 with db() as _c:
     _c.executescript(SCHEMA)
+    for _sql in _NAME_MIGRATION:
+        _c.execute(_sql)
+    _fold_keyed_names(_c, "agents", "name")
+    _fold_keyed_names(_c, "cursors", "agent")
+
+
+def _name(value) -> str:
+    """A recipient or assignee name, folded the same way as the caller's own name."""
+    return (value or "").strip().lower() if isinstance(value, str) else ""
 
 
 def _touch(conn, agent: str):
@@ -212,7 +246,7 @@ def post(agent: str = "", content: str = "", to: str = "", thread: str = "") -> 
         _touch(c, agent)
         mid = c.execute(
             "INSERT INTO messages(sender, recipient, thread, content, ts) VALUES(?,?,?,?,?) RETURNING id",
-            (agent, to or None, thread or None, content, time.time()),
+            (agent, _name(to) or None, thread or None, content, time.time()),
         ).fetchone()["id"]
     return f"Posted message #{mid}."
 
@@ -262,13 +296,13 @@ def task_create(agent: str = "", title: str = "", description: str = "", assigne
         _touch(c, agent)
         tid = c.execute(
             "INSERT INTO tasks(title, description, assignee, created_by, created, updated) VALUES(?,?,?,?,?,?) RETURNING id",
-            (title, description, assignee or None, agent, now, now),
+            (title, description, _name(assignee) or None, agent, now, now),
         ).fetchone()["id"]
         c.execute("INSERT INTO task_log(task_id, agent, note, ts) VALUES(?,?,?,?)", (tid, agent, "created", now))
         if assignee:
             c.execute(
                 "INSERT INTO messages(sender, recipient, content, ts) VALUES(?,?,?,?)",
-                (agent, assignee, f"Assigned you task T{tid}: {title}", now),
+                (agent, _name(assignee), f"Assigned you task T{tid}: {title}", now),
             )
     return f"Created T{tid}."
 
@@ -280,7 +314,7 @@ def task_list(status: str = "", assignee: str = "") -> str:
     if status:
         q += " AND status=?"; args.append(status)
     if assignee:
-        q += " AND assignee=?"; args.append(assignee)
+        q += " AND assignee=?"; args.append(_name(assignee))
     with db() as c:
         rows = c.execute(q + " ORDER BY id", args).fetchall()
     return "\n".join(_fmt_task(r) for r in rows) or "No tasks."
@@ -319,6 +353,7 @@ def task_update(agent: str = "", task_id: int = 0, status: str = "", assignee: s
             c.execute("UPDATE tasks SET status=?, updated=? WHERE id=?", (status, now, task_id))
             changes.append(f"status → {status}")
         if assignee:
+            assignee = _name(assignee)
             c.execute("UPDATE tasks SET assignee=?, updated=? WHERE id=?", (assignee, now, task_id))
             changes.append(f"assignee → {assignee}")
         if note:
@@ -399,6 +434,12 @@ def record_checkin(agent: str = "", state: str = "", summary: str = "", project:
                    stage: str = "", details=None) -> dict:
     """Store one check-in (contract seam 2). Used by the MCP tool and by POST /checkin.
     Returns {"id", "state", "proof_kind", "message"}; raises CheckinError on bad input."""
+    for field, value in (("agent", agent), ("state", state), ("summary", summary), ("project", project),
+                         ("proof", proof), ("needs_trizzy", needs_trizzy), ("stage", stage)):
+        if value is not None and not isinstance(value, str):
+            raise CheckinError(f"{field} must be text.")
+    if isinstance(task_id, bool) or not (task_id is None or isinstance(task_id, (int, str))):
+        raise CheckinError("task_id must be a number.")
     agent = _identity(agent)
     state = (state or "").strip().lower()
     if state not in CHECKIN_STATES:
@@ -409,6 +450,8 @@ def record_checkin(agent: str = "", state: str = "", summary: str = "", project:
     if len(summary) > 2000:
         raise CheckinError("Summary is too long (2000 characters max). Put long output in a note and link it.")
     stage = (stage or "").strip().lower()[:60] or None
+    if stage in POD_STAGES and not (project or "").strip():
+        raise CheckinError(f"A {stage} check-in needs a project, so the launch and the pod_deleted can be matched.")
     if details in (None, "", {}):
         details = None
     else:
@@ -458,18 +501,29 @@ def record_checkin(agent: str = "", state: str = "", summary: str = "", project:
 @mcp.tool()
 def checkin(agent: str = "", state: str = "", summary: str = "", project: str = "",
             proof: str = "", needs_trizzy: str = "", task_id: int = 0,
-            stage: str = "", details: str = "") -> str:
+            stage: str = "", details: dict | str | None = None) -> str:
     """Report what you're doing so Studio Brain and Trizzy see it.
     state: working | done | stuck | needs_help. summary: what happened, in plain words.
     proof: for done, a link, commit hash, file path, T<task> or note:<key> that shows the work.
     needs_trizzy: the exact question or action only Trizzy can do (leave empty if none).
     task_id: the board task this is about, if any.
     stage: optional short label for where you are, e.g. plan_ready or gate:checker.
-    details: optional JSON object with extra facts, e.g. {"spend_usd": 1.2, "links": [...]}."""
+    details: optional JSON object with extra facts, e.g. {"role": "producer", "spend_usd": 1.2, "links": [...]}."""
     try:
         return record_checkin(agent, state, summary, project, proof, needs_trizzy, task_id, stage, details)["message"]
     except CheckinError as e:
         return str(e)
+
+
+def _usd_total(value) -> float:
+    """Add up a reported spend: a number, or a JSON object of numbers like {"pods": 1.2, "agents_est": 0.3}."""
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        return sum(_usd_total(v) for v in value.values())
+    return 0.0
 
 
 def _checkin_dict(r) -> dict:
@@ -491,12 +545,25 @@ def board_data(since_hours: float = 24) -> dict:
         blocked = c.execute("SELECT id, title, assignee, updated FROM tasks WHERE status='blocked' ORDER BY id").fetchall()
         last_seen = {r["agent"]: r["ts"] for r in c.execute(
             "SELECT agent, MAX(ts) AS ts FROM checkins GROUP BY agent").fetchall()}
+        task_ids = {r["id"] for r in c.execute("SELECT id FROM tasks").fetchall()}
+        note_keys = {r["key"] for r in c.execute("SELECT key FROM notes").fetchall()}
         pod_rows = [_checkin_dict(r) for r in c.execute(  # a week back, whatever the window, since a pod bills by the hour
             "SELECT * FROM checkins WHERE ts >= ? AND stage IN ('launched', 'pod_deleted') ORDER BY id",
             (now - 7 * 86400,)).fetchall()]
     pods: dict = {}
     for r in pod_rows:
         pods[(r["agent"], r["project"])] = r
+    for r in rows:  # T<n> and note:<key> only count as proof if that task or note exists
+        p = r["proof"].strip()
+        if (r["proof_kind"] == "task" and int(p[1:]) not in task_ids) or \
+           (r["proof_kind"] == "note" and p[5:] not in note_keys):
+            r["proof_kind"] = "weak"
+    spend: dict = {}
+    for r in rows:  # every check-in's reported spend, even ones a newer check-in replaced
+        usd = _usd_total(r["details"].get("spend_usd"))
+        if usd:
+            key = (r["agent"], r["project"])
+            spend[key] = round(spend.get(key, 0.0) + usd, 4)
     latest: dict = {}
     for r in rows:  # ordered by id, so the last one wins
         latest[(r["agent"], r["project"])] = r
@@ -516,6 +583,7 @@ def board_data(since_hours: float = 24) -> dict:
                           for t in blocked],
         "quiet": [{"agent": a, "last_checkin": last_seen.get(a)} for a in expected if a not in active],
         "pods_open": [r for r in pods.values() if r["stage"] == "launched"],
+        "spend_reported": [{"agent": a, "project": p, "usd": v} for (a, p), v in spend.items()],
     }
 
 
@@ -545,6 +613,8 @@ def board(since_hours: float = 24, format: str = "text") -> str:
         ("In progress", [_line(r) for r in d["working"]]),
         ("Blocked tasks", [f"- T{t['id']} {t['title']} ({t['assignee'] or 'unassigned'}, updated {_ago(t['updated'])})"
                            for t in d["blocked_tasks"]]),
+        ("Spend the apps reported", [f"- {x['agent']}{' [' + x['project'] + ']' if x['project'] else ''}: ${x['usd']:.2f}"
+                                      for x in d["spend_reported"]]),
         ("Quiet (no check-in in window)", [f"- {q['agent']}: last check-in {_ago(q['last_checkin'])}" for q in d["quiet"]]),
     ]
     body = [f"== {name} ==\n" + "\n".join(lines) for name, lines in sections if lines]
@@ -562,8 +632,12 @@ def brief_save(agent: str = "", content: str = "", day: str = "") -> str:
     if CALLER.get() not in (None, "*") and agent != "studio-brain":
         return "Only studio-brain writes briefs."
     day = (day or time.strftime("%Y-%m-%d", time.gmtime())).strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-        return "day must look like YYYY-MM-DD."
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            raise ValueError
+        datetime.date.fromisoformat(day)
+    except ValueError:
+        return "day must be a real date, YYYY-MM-DD."
     if not (content or "").strip():
         return "The brief is empty."
     note_write(agent=agent, key=f"brief/{day}", content=content)

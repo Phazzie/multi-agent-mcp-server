@@ -46,10 +46,12 @@ How each run goes:
 What the brief looks like:
 
 - First line: how many things need Trizzy, or "Nothing needs you today."
-- Then these sections, in this order, each left out when empty: **Needs you**, **Stuck**, **Done without proof**, **Done**, **In progress**, **Quiet**.
+- Then these sections, in this order, each left out when empty: **Needs you**, **Stuck**, **Blocked tasks**, **Done without proof**, **Done**, **In progress**, **Quiet**.
+- **Blocked tasks** lists every task in the board's `blocked_tasks`, even with no check-in today, since a blocker nobody mentions still blocks.
 - One line per item: the app, the project, what happened, and the proof link when there is one. Under **Needs you**, write the exact question or action, and what it unblocks.
 - Every entry in the board's `pods_open` goes under **Needs you** as "a pod for <project> was launched and no pod_deleted came after it: check it isn't still running", since a pod bills by the hour.
-- A check-in's `details` may hold `spend_usd`. Add up what the day's check-ins report and give one spend line at the end, saying it is what the apps reported, not a bill.
+- The board's `spend_reported` adds up the `spend_usd` every check-in in the window reported, per app and project. Give one spend line at the end with the total, saying it is what the apps reported, not a bill.
+- End each item line with its check-in number, like (#12), or its task, like (T3). Every line must come from a board record you can point to; if you can't point to one, leave the line out.
 - Plain words, short sentences, no jargon. Under 300 words. If a day is quiet, the brief is short.
 
 Rules you never break:

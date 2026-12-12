@@ -101,7 +101,8 @@ Runners keep their own event names in `stage` and map them to a `state`:
 | `package_refused`, `failed` | `stuck` | `summary` says why |
 
 `details` carries the rest (`role`, `session_id`, `spend_usd`, `links`, ticket
-count). A `pod_deleted` check-in matters: Studio Brain lists any `launched`
+count). A `launched` or `pod_deleted` check-in must carry a `project`, or it is
+refused, so each launch can be matched with its own deletion. A `pod_deleted` check-in matters: Studio Brain lists any `launched`
 project with no later `pod_deleted` under Needs you, since a pod left running
 costs money. The board does this match for it in `pods_open`: the newest
 `launched` or `pod_deleted` check-in per agent and project over the last 7
@@ -126,7 +127,8 @@ board(since_hours=24, format="text") -> str
   "working":         [CheckIn],
   "blocked_tasks":   [{"id": 3, "title": "...", "assignee": "muse", "updated": 1765000000.0}],
   "quiet":           [{"agent": "cursor", "last_checkin": null}],
-  "pods_open":       [CheckIn]
+  "pods_open":       [CheckIn],
+  "spend_reported":  [{"agent": "video-runner", "project": "vid-001", "usd": 3.4}]
 }
 ```
 
@@ -146,6 +148,11 @@ Rules:
 - `quiet` lists every name in `TRIO_EXPECTED_APPS` (comma-separated) with no
   check-in in the window.
 - `pods_open` looks back 7 days, whatever the window: see seam 2's event table.
+- `spend_reported` adds up `details.spend_usd` (a number, or an object of numbers)
+  from **every** check-in in the window, per app and project, so spend reported
+  in an earlier check-in still counts after a newer one replaces it.
+- A `T<n>` or `note:<key>` proof only counts when that task or note exists;
+  otherwise it shows as `weak` and goes to `done_unproven`.
 
 ## Seam 4: Studio Brain to hub and to Trizzy, the daily picture
 

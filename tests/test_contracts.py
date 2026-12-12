@@ -117,7 +117,7 @@ def test_board_latest_per_project_and_needs_trizzy(hub):
     assert [r["agent"] for r in d["needs_trizzy"]] == ["grok-bot", "claude-code"]
     assert [q["agent"] for q in d["quiet"]] == ["cursor"]
     assert set(d) == {"window_hours", "generated_at", "needs_trizzy", "stuck", "done_unproven",
-                      "done", "working", "blocked_tasks", "quiet", "pods_open"}
+                      "done", "working", "blocked_tasks", "quiet", "pods_open", "spend_reported"}
     text = hub.board()
     assert text.index("== Needs Trizzy ==") < text.index("== In progress ==") < text.index("== Quiet")
     assert json.loads(hub.board(format="json"))["window_hours"] == 24
@@ -255,6 +255,81 @@ def test_pods_open(hub):
                   ("video-runner", "vid-0", "working", "old pod", "launched", time.time() - 30 * 3600))
     assert sorted(r["project"] for r in hub.board_data()["pods_open"]) == ["vid-0", "vid-1"]
     assert "== Pods launched with no pod_deleted since ==" in hub.board()
+
+
+def test_http_checkin_rejects_wrong_types(client):
+    for body in ({"state": "working", "summary": 123}, {"state": ["working"], "summary": "x"},
+                 {"state": "working", "summary": "x", "project": {"a": 1}},
+                 {"state": "working", "summary": "x", "task_id": True},
+                 {"state": "working", "summary": "x", "task_id": 1.5}):
+        r = client.post(f"/k/{MUSE}/checkin", json=body)
+        assert r.status_code == 400 and not r.json()["ok"], (body, r.text)
+
+
+def test_names_fold_to_lowercase_everywhere(hub):
+    hub.post(agent="claude-code", to="Muse", content="hi")
+    hub.task_create(agent="claude-code", title="hooks", assignee=" Muse ")
+    assert "hi" in hub.inbox(agent="Muse")
+    assert "hooks — muse" in hub.task_list(assignee="MUSE")
+    hub.task_update(agent="claude-code", task_id=1, assignee="Cursor")
+    assert "hooks — cursor" in hub.task_list(assignee="cursor")
+
+
+def test_old_mixed_case_names_are_migrated(hub, monkeypatch):
+    now = time.time()
+    with hub.db() as c:
+        c.execute("INSERT INTO messages(sender, recipient, content, ts) VALUES(?,?,?,?)", ("Claude", "Muse", "old note", now))
+        c.execute("INSERT INTO tasks(title, status, assignee, created_by, created, updated) VALUES(?,?,?,?,?,?)",
+                  ("old task", "open", "Muse", "Claude", now, now))
+        for n in ("Muse", "MUSE", "Grok"):
+            c.execute("INSERT INTO agents(name, role, joined, last_seen) VALUES(?,?,?,?)", (n, "", now, now))
+        c.execute("INSERT INTO cursors(agent, last_read) VALUES(?, 0)", ("Muse",))
+    import importlib
+    import sys as _sys
+    _sys.modules.pop("server", None)
+    server = importlib.import_module("server")  # importing runs the migration
+    assert "old note" in server.inbox(agent="muse")
+    assert "old task" in server.task_list(assignee="muse")
+    with server.db() as c:
+        names = sorted(r["name"] for r in c.execute("SELECT name FROM agents").fetchall())
+    assert names == ["grok", "muse"]
+
+
+def test_review_fixes(hub):
+    # proof must point at something that exists
+    hub.task_create(agent="ticket-writer", title="shot 1")
+    hub.checkin(agent="ticket-writer", state="done", summary="a", proof="T1")
+    hub.checkin(agent="ticket-writer", state="done", summary="b", proof="T99")
+    hub.checkin(agent="muse", state="done", summary="c", proof="HTTPS://Example.com/x")
+    d = hub.board_data()
+    assert [r["summary"] for r in d["done"]] == ["a", "c"]
+    assert [r["summary"] for r in d["done_unproven"]] == ["b"]
+    # pod events need a project
+    assert "needs a project" in hub.checkin(agent="video-runner", state="working", summary="up", stage="launched")
+    # spend from every check-in counts, even replaced ones
+    hub.checkin(agent="video-runner", project="v1", state="working", summary="1", details={"spend_usd": {"pods": 1.5, "agents_est": 0.25}})
+    hub.checkin(agent="video-runner", project="v1", state="working", summary="2", details='{"spend_usd": 2}')
+    assert hub.board_data()["spend_reported"] == [{"agent": "video-runner", "project": "v1", "usd": 3.75}]
+    assert "video-runner [v1]: $3.75" in hub.board()
+    # briefs need a real date
+    assert "real date" in hub.brief_save(agent="studio-brain", content="x", day="2026-02-31")
+
+
+def test_duplicate_app_keys_fail(hub, monkeypatch):
+    monkeypatch.setenv("TRIO_TOKEN_SHA256", sha(MASTER))
+    for raw, msg in ((f"muse={sha(MUSE)},cursor={sha(MUSE)}", "same key"), (f"muse={sha(MASTER)}", "master key")):
+        monkeypatch.setenv("TRIO_APP_KEYS", raw)
+        sys.modules.pop("hosted", None)
+        with pytest.raises(SystemExit, match=msg):
+            importlib.import_module("hosted")
+
+
+def test_mcp_checkin_takes_details_object(client):
+    text, err = _rpc(client, MUSE, "checkin", {"state": "working", "summary": "x", "project": "p",
+                                                "details": {"role": "producer", "spend_usd": 1}})
+    assert "Checked in" in text and not err, text
+    text, _ = _rpc(client, BRAIN, "board", {"format": "json"})
+    assert json.loads(text)["working"][0]["details"] == {"role": "producer", "spend_usd": 1}
 
 
 def test_details_limits(hub):

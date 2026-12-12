@@ -28,12 +28,15 @@ CHECK-INS (every 30 minutes)
 CHECK IN (this is how Trizzy sees your work)
 - When you start something: checkin(agent="<YOUR NAME>", state="working", project="<project>",
   summary="<what you're doing>").
-- When you finish: checkin(state="done", summary="<what you did>", proof="<link, commit, file
-  path, T<task number> or note:<key>>"). A "done" with no proof shows up as
-  "done without proof" in Trizzy's daily picture.
-- When you're stuck: checkin(state="stuck", summary="<what's in the way>").
-- When only Trizzy can unblock you: checkin(state="needs_help", summary="<what's going on>",
-  needs_trizzy="<the exact question or action you need from him>").
+- Use the same project="<project>" on every check-in about that work, start to finish.
+  The board keeps one line per app and project, so a check-in without it shows up as
+  separate work and the first one stays "working".
+- When you finish: checkin(agent="<YOUR NAME>", state="done", project="<project>", summary="<what you did>",
+  proof="<link, commit, file path, T<task number> or note:<key>>"). A "done" with no proof
+  shows up as "done without proof" in Trizzy's daily picture.
+- When you're stuck: checkin(agent="<YOUR NAME>", state="stuck", project="<project>", summary="<what's in the way>").
+- When only Trizzy can unblock you: checkin(agent="<YOUR NAME>", state="needs_help", project="<project>",
+  summary="<what's going on>", needs_trizzy="<the exact question or action you need from him>").
 - Working on a board task? Add task_id=N, and the task moves with your check-in.
 - Never post or check in as another app.
 

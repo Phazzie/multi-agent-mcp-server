@@ -52,6 +52,10 @@ def _parse_app_keys(raw: str) -> dict[str, str]:
             raise SystemExit(f"TRIO_APP_KEYS entry is not name=sha256hex: {part[:20]}...")
         if not all(ch in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in name):
             raise SystemExit(f"TRIO_APP_KEYS name must be a-z, 0-9 or '-': {name[:20]}")
+        if digest in out:
+            raise SystemExit(f"TRIO_APP_KEYS gives {out[digest]} and {name} the same key; each app needs its own.")
+        if digest == TOKEN_SHA256:
+            raise SystemExit(f"TRIO_APP_KEYS gives {name} the master key; app keys must differ from it.")
         out[digest] = name
     return out
 

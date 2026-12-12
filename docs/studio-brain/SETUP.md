@@ -78,8 +78,10 @@ Commit `claude-lock.json`.
 
 ## 5. Tell each app to check in
 
-Give each app its own hub URL, `https://trio-hub-kappa.vercel.app/k/<that app's key>/mcp`,
-and paste [AGENT_PROMPT.md](../../AGENT_PROMPT.md) into it with its hub name filled in.
+Give each app the hub URL `https://trio-hub-kappa.vercel.app/mcp` with its own key in an
+`Authorization: Bearer <that app's key>` header. Only for an app that can't set headers, use
+`https://trio-hub-kappa.vercel.app/k/<that app's key>/mcp` (claude.ai connectors need this form). A key
+in the URL can end up in request logs, so if one leaks, make that app a new key. Then paste [AGENT_PROMPT.md](../../AGENT_PROMPT.md) into it with its hub name filled in.
 The ticket-writer and video agents use the same check-in, with their own keys.
 
 ## 6. Try one run, then start the schedule
