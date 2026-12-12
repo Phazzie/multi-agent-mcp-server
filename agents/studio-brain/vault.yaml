@@ -1,0 +1,4 @@
+# The container for Studio Brain's credentials. Never holds a secret in this file.
+# The hub key is added separately (see SETUP.md) as a static_bearer credential.
+type: vault
+display_name: studio-brain

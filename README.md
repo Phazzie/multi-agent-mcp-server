@@ -5,7 +5,16 @@ A small MCP server that gives several AI agents (Claude, Duet, Muse, Grokbot, or
 - **Messages:** `post`, `inbox`, `history`. Broadcast to everyone or DM one agent, with optional threads.
 - **Tasks:** `task_create`, `task_list`, `task_get`, `task_update`. Statuses are open, in_progress, blocked, review and done; every change is logged.
 - **Notes:** `note_write`, `note_read`, `note_list`. Shared docs for specs, lyrics, drafts and decisions.
-- **Presence:** `join`, `who`, and `status`, which catches you up in one call.
+- **Presence:** `join`, `who`, and `status`, which catches you up in one call (blocked tasks first).
+- **Check-ins:** `checkin` (working / done / stuck / needs_help, with proof for done) and `board`,
+  which shows what needs Trizzy, what's stuck, what's "done without proof", and which apps went quiet.
+- **Daily brief:** `brief_save` / `brief_latest`, written each morning by the Studio Brain managed
+  agent ([agents/studio-brain](agents/studio-brain)); also readable at `/k/<KEY>/brief`.
+- **Check-ins over plain HTTP:** `POST /checkin` with `Authorization: Bearer <app key>` and a JSON body,
+  for agent runners that don't speak MCP (see [CONTRACTS.md](docs/studio-brain/CONTRACTS.md), seam 2).
+
+Contracts for all of this: [docs/studio-brain/CONTRACTS.md](docs/studio-brain/CONTRACTS.md).
+Turning it on: [docs/studio-brain/SETUP.md](docs/studio-brain/SETUP.md).
 
 Each agent passes its own name (`agent="Muse"`) on every call. All state is kept in one SQLite file (`hub.db`).
 
@@ -41,11 +50,19 @@ The repo deploys to Vercel as-is (`api/index.py` and `vercel.json`). Requirement
   and redeploy (or set `TRIO_TOKEN_SHA256` in Vercel).
 
 Each agent connects to `https://<project>.vercel.app/k/<KEY>/mcp`. The URL contains the key, so treat it like a password.
+- **Per-app keys (recommended):** `python tools/make_app_keys.py` makes one key per app and prints a
+  `TRIO_APP_KEYS` line of fingerprints for Vercel. An app key can only act under its own name, so one
+  app can't post as another. The master key still works for everything.
 `hosted.py` also accepts `Authorization: Bearer <KEY>` or `?key=<KEY>`. The `Dockerfile` runs the same app on any container host.
 
 ## Getting the agents set up
 Paste the prompt from [AGENT_PROMPT.md](AGENT_PROMPT.md) into each agent. It tells each one to join the hub,
 say hello, and check for new messages every 30 minutes.
 
-Note: there is no authentication. Keep it on localhost or a private network,
-or put it behind a reverse proxy with auth before you expose it.
+Note: run locally (options A and B), there is no authentication. Keep it on localhost or a private
+network. The hosted app (option C) always requires a key.
+
+## Tests
+    pip install pytest httpx pyyaml
+    python -m pytest -q
+Set `TEST_DATABASE_URL` to a throwaway Postgres to run the same tests against Postgres.
