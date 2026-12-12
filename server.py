@@ -148,22 +148,35 @@ _NAME_MIGRATION = [
 ]
 
 
-def _fold_keyed_names(conn, table: str, col: str):
-    """agents and cursors are keyed by name: rename a row where the lowercase name is free, else drop it."""
-    for r in conn.execute(f"SELECT {col} FROM {table} WHERE {col} != lower({col})").fetchall():
-        old = r[col]
-        if conn.execute(f"SELECT 1 FROM {table} WHERE {col} = ?", (old.lower(),)).fetchone():
-            conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))
-        else:
-            conn.execute(f"UPDATE {table} SET {col} = ? WHERE {col} = ?", (old.lower(), old))
+# agents and cursors are keyed by name: rename a row where the lowercase name is free, else drop it.
+# Plain fixed SQL per table (no table names built into strings).
+_KEYED_FOLDS = (
+    ("SELECT name AS n FROM agents WHERE name != lower(name)",
+     "SELECT 1 FROM agents WHERE name = ?",
+     "DELETE FROM agents WHERE name = ?",
+     "UPDATE agents SET name = ? WHERE name = ?"),
+    ("SELECT agent AS n FROM cursors WHERE agent != lower(agent)",
+     "SELECT 1 FROM cursors WHERE agent = ?",
+     "DELETE FROM cursors WHERE agent = ?",
+     "UPDATE cursors SET agent = ? WHERE agent = ?"),
+)
+
+
+def _fold_keyed_names(conn):
+    for find, exists, drop, rename in _KEYED_FOLDS:
+        for r in conn.execute(find).fetchall():
+            old = r["n"]
+            if conn.execute(exists, (old.lower(),)).fetchone():
+                conn.execute(drop, (old,))
+            else:
+                conn.execute(rename, (old.lower(), old))
 
 
 with db() as _c:
     _c.executescript(SCHEMA)
     for _sql in _NAME_MIGRATION:
         _c.execute(_sql)
-    _fold_keyed_names(_c, "agents", "name")
-    _fold_keyed_names(_c, "cursors", "agent")
+    _fold_keyed_names(_c)
 
 
 def _name(value) -> str:
